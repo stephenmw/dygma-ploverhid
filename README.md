@@ -34,6 +34,25 @@ Check patch status or reset back to clean upstream:
 ./scripts/apply-patches.sh reset
 ```
 
+## Building with Nix
+
+For a clean sandboxed build (applies `patches/` automatically without dirtying `NeuronWireless_sonsei/`):
+
+```sh
+nix build path:.
+```
+
+Select the resulting `result` folder in Bazecor's custom firmware dialog (contains `Wireless_neuron.bin` and the official `keyscanner.bin`).
+
+For incremental local development:
+
+```sh
+nix develop path:.
+sonsei-build
+```
+
+`sonsei-build` ensures patches are applied, compiles into `NeuronWireless_sonsei/build/nix-dev`, verifies HID descriptors, and writes Bazecor outputs to `build/bazecor`. To run the vendored Kaleidoscope simulator tests, use `sonsei-test [tests/path]` or `nix run path:.#simulator-tests`.
+
 ## Upgrading Upstream Firmware
 
 1. Reset any applied patches: `./scripts/apply-patches.sh reset`
