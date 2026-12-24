@@ -55,6 +55,19 @@ sonsei-build
 
 `sonsei-build` ensures patches are applied, compiles into `NeuronWireless_sonsei/build/nix-dev`, verifies HID descriptors, and writes Bazecor outputs to `build/bazecor`. To run the vendored Kaleidoscope simulator tests, use `sonsei-test [tests/path]` or `nix run path:.#simulator-tests`.
 
+### Running & Building Bazecor with Nix
+
+All Bazecor commands stage a patched copy into `build/bazecor-work/` (keeping the `Bazecor/` submodule untouched) and reuse `node_modules` across runs:
+
+```sh
+nix run path:.#bazecor         # apply patches in build/bazecor-work and launch Bazecor
+nix run path:.#bazecor-build   # package Bazecor app into build/bazecor-work/out/
+nix run path:.#bazecor-build -- --make  # build distributable installer (DMG/ZIP/AppImage)
+nix run path:.#bazecor-test    # run Bazecor's Vitest suite (including PloverHID tests)
+```
+
+Inside `nix develop path:.`, the same commands are available as `bazecor-run`, `bazecor-build`, and `bazecor-test`.
+
 ## Upgrading Upstream Firmware
 
 1. Reset any applied patches: `./scripts/apply-patches.sh reset`

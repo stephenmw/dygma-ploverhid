@@ -24,6 +24,83 @@
             hash = "sha256-4U1HggnMofTcfBY8lO1yJ5Z0bVSTZNZ5FgU2Ca98LAE=";
           };
           buildTools = [ pkgs.gcc-arm-embedded-13 pkgs.gnumake python ];
+          yarnPkg = pkgs.yarn.override { nodejs = pkgs.nodejs_22; };
+          bazecorTools = [
+            pkgs.nodejs_22
+            yarnPkg
+            pkgs.python3
+            pkgs.gnumake
+            pkgs.pkg-config
+            pkgs.rsync
+            pkgs.gnupatch
+            pkgs.coreutils
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.stdenv.cc
+            pkgs.systemd
+            pkgs.libusb1
+          ];
+          bazecorStageScript = ''
+            if [[ ! -f "$PWD/Bazecor/package.json" || ! -d "$PWD/patches/Bazecor" ]]; then
+              echo "Run this command from the sonsei-ploverhid repository root with Bazecor initialized." >&2
+              exit 1
+            fi
+            work="$PWD/build/bazecor-work"
+            mkdir -p "$work"
+            rsync -a --delete \
+              --exclude='.git' \
+              --exclude='node_modules' \
+              --exclude='out' \
+              --exclude='.webpack' \
+              --exclude='dist' \
+              --exclude='.yarn-lock.sha256' \
+              "$PWD/Bazecor/" "$work/"
+            chmod -R u+w "$work"
+            shopt -s nullglob
+            for p in "$PWD/patches/Bazecor"/*.patch; do
+              echo "[patch] ''${p#"$PWD/"} -> build/bazecor-work"
+              patch -d "$work" -p1 --batch --forward < "$p"
+            done
+            shopt -u nullglob
+            lock_hash="$(sha256sum "$work/yarn.lock" | cut -d' ' -f1)"
+            if [[ ! -d "$work/node_modules" || ! -f "$work/.yarn-lock.sha256" || "$(cat "$work/.yarn-lock.sha256")" != "$lock_hash" ]]; then
+              echo "[yarn] Installing Bazecor dependencies in build/bazecor-work..."
+              (cd "$work" && yarn install --frozen-lockfile)
+              printf '%s\n' "$lock_hash" > "$work/.yarn-lock.sha256"
+            fi
+          '';
+          bazecorRun = pkgs.writeShellApplication {
+            name = "bazecor-run";
+            runtimeInputs = bazecorTools;
+            text = ''
+              ${bazecorStageScript}
+              cd "$work"
+              exec yarn start "$@"
+            '';
+          };
+          bazecorBuild = pkgs.writeShellApplication {
+            name = "bazecor-build";
+            runtimeInputs = bazecorTools;
+            text = ''
+              ${bazecorStageScript}
+              cd "$work"
+              if [[ "''${1:-}" == "--make" ]]; then
+                shift
+                NODE_ENV=development yarn make-dev "$@"
+              else
+                NODE_ENV=development yarn package "$@"
+              fi
+              echo "Bazecor build output: $work/out"
+            '';
+          };
+          bazecorTest = pkgs.writeShellApplication {
+            name = "bazecor-test";
+            runtimeInputs = bazecorTools;
+            text = ''
+              ${bazecorStageScript}
+              cd "$work"
+              exec yarn test --run "$@"
+            '';
+          };
           # The vendored tests predate the current Keyboardio bundle layout.
           keyboardioBundle = pkgs.fetchFromGitHub {
             owner = "keyboardio";
@@ -291,14 +368,39 @@
             default = firmware;
             sonsei = firmware;
             simulator-tests = simulatorTest;
+            bazecor = bazecorRun;
+            bazecor-run = bazecorRun;
+            bazecor-build = bazecorBuild;
+            bazecor-test = bazecorTest;
             inherit keyscanner;
           };
+          apps = {
+            bazecor = {
+              type = "app";
+              program = "${bazecorRun}/bin/bazecor-run";
+            };
+            bazecor-run = {
+              type = "app";
+              program = "${bazecorRun}/bin/bazecor-run";
+            };
+            bazecor-build = {
+              type = "app";
+              program = "${bazecorBuild}/bin/bazecor-build";
+            };
+            bazecor-test = {
+              type = "app";
+              program = "${bazecorTest}/bin/bazecor-test";
+            };
+          };
           devShells.default = pkgs.mkShellNoCC {
-            packages = buildTools ++ testTools ++ [ devBuild simulatorTest ];
+            packages = buildTools ++ testTools ++ bazecorTools ++ [
+              devBuild simulatorTest bazecorRun bazecorBuild bazecorTest
+            ];
           };
         };
     in {
       packages = forAllSystems (system: (environmentFor system).packages);
+      apps = forAllSystems (system: (environmentFor system).apps);
       devShells = forAllSystems (system: (environmentFor system).devShells);
       checks = forAllSystems (system: { firmware = self.packages.${system}.sonsei; });
     };
