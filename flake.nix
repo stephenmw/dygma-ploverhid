@@ -206,6 +206,7 @@
                   && rel != "NeuronWireless_sonsei/libraries/SDK"
                   && (!pkgs.lib.hasPrefix "NeuronWireless_sonsei/build/" rel
                     || builtins.elem rel [
+                      "NeuronWireless_sonsei/build/.gitignore"
                       "NeuronWireless_sonsei/build/Makefile"
                       "NeuronWireless_sonsei/build/MakeDefsBsp.mk"
                       "NeuronWireless_sonsei/build/firmwareSealCreator.py"
