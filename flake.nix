@@ -365,16 +365,23 @@
           };
         in {
           packages = {
-            default = firmware;
-            sonsei = firmware;
-            simulator-tests = simulatorTest;
+            default = bazecorRun;
             bazecor = bazecorRun;
             bazecor-run = bazecorRun;
+            build = bazecorBuild;
             bazecor-build = bazecorBuild;
+            test = bazecorTest;
             bazecor-test = bazecorTest;
+            sonsei = firmware;
+            sonsei-tests = simulatorTest;
+            simulator-tests = simulatorTest;
             inherit keyscanner;
           };
           apps = {
+            default = {
+              type = "app";
+              program = "${bazecorRun}/bin/bazecor-run";
+            };
             bazecor = {
               type = "app";
               program = "${bazecorRun}/bin/bazecor-run";
@@ -383,13 +390,29 @@
               type = "app";
               program = "${bazecorRun}/bin/bazecor-run";
             };
+            build = {
+              type = "app";
+              program = "${bazecorBuild}/bin/bazecor-build";
+            };
             bazecor-build = {
               type = "app";
               program = "${bazecorBuild}/bin/bazecor-build";
             };
+            test = {
+              type = "app";
+              program = "${bazecorTest}/bin/bazecor-test";
+            };
             bazecor-test = {
               type = "app";
               program = "${bazecorTest}/bin/bazecor-test";
+            };
+            sonsei-tests = {
+              type = "app";
+              program = "${simulatorTest}/bin/sonsei-test";
+            };
+            simulator-tests = {
+              type = "app";
+              program = "${simulatorTest}/bin/sonsei-test";
             };
           };
           devShells.default = pkgs.mkShellNoCC {
