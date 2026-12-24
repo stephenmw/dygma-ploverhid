@@ -1,0 +1,244 @@
+diff --git a/build/.gitignore b/build/.gitignore
+index ae6e1b2..6ec55c2 100644
+--- a/build/.gitignore
++++ b/build/.gitignore
+@@ -1,2 +1,4 @@
+ debug
+ release
++
++ploverhid-release/
+diff --git a/build/Makefile b/build/Makefile
+index 8ab56b0..e24eb51 100644
+--- a/build/Makefile
++++ b/build/Makefile
+@@ -238,6 +238,7 @@ INCDIR += -I$(KALEIDOSCOPE_ROOT_DIR)/src/kaleidoscope/device/dygma/keyboardManag
+ INCDIR += -I$(KALEIDOSCOPE_ROOT_DIR)/src/kaleidoscope/plugin/
+ 
+ # Keyboardio HID
++INCDIR += -I$(LIB_ROOT_DIR)/PloverHID/
+ INCDIR += -I$(KEYBOARDIO_HID_ROOT_DIR)/src/
+ 
+ # SDK
+@@ -469,6 +470,7 @@ SRCSCXX += $(LIB_ROOT_DIR)/Communications/src/device/neuron/sonsei/Communication
+ #SRCSCXX += $(LIB_ROOT_DIR)/Communications/src/Communications_protocol_rf.cpp
+ 
+ # Keyboardio HID
++SRCSCXX += $(LIB_ROOT_DIR)/PloverHID/PloverHID.cpp
+ SRCSCXX += $(KEYBOARDIO_HID_ROOT_DIR)/src/MultiReport/ConsumerControl.cpp
+ SRCSCXX += $(KEYBOARDIO_HID_ROOT_DIR)/src/MultiReport/Keyboard.cpp
+ SRCSCXX += $(KEYBOARDIO_HID_ROOT_DIR)/src/MultiReport/Mouse.cpp
+diff --git a/src/hid_report_descriptor.cpp b/src/hid_report_descriptor.cpp
+index 45fdbd0..8123f0e 100644
+--- a/src/hid_report_descriptor.cpp
++++ b/src/hid_report_descriptor.cpp
+@@ -20,70 +20,32 @@
+  */
+ 
+ #include "hidDefy.h"
+-#include <string.h>
++#include "PloverHIDProtocol.h"
+ 
+-#warning "Temporary SONSEI usage definition needs to be added to hidDefy.h when we publicly announce the new Sonsei product."
+-#define RAW_USAGE_SONSEI    0x01
++#define RAW_USAGE_SONSEI 0x01
++#define USB_RAW_HID_REPORT_SIZE 63
+ 
+-// BLE descriptor: full 200-byte Raw HID report (report ID 5)
+-const uint8_t hid_report_descriptor_sonsei[] = HID_DEFY_REPORT_DESCRIPTOR( RAW_USAGE_SONSEI );
+-
+-void hid_report_descriptor_get( const uint8_t ** pp_desc, uint32_t * p_desc_len )
+-{
+-    *pp_desc = &hid_report_descriptor_sonsei[0];
+-    *p_desc_len = sizeof( hid_report_descriptor_sonsei );
+-}
+-
+-// ── USB descriptor: same reports as BLE but Raw HID uses 63-byte reports ────
+-//
+-// USB Full Speed interrupt endpoints are limited to 64 bytes per packet.
+-// With the 1-byte report ID prepended, the maximum data payload is 63 bytes.
+-// The BLE Raw HID section (200 bytes) is always the last item appended by
+-// HID_DEFY_REPORT_DESCRIPTOR, so we can swap it for a 63-byte version.
+-//
+-// Both TUD_HID_REPORT_DESC_GENERIC_INOUT_DYGMA(200,...) and (63,...) produce
+-// the same number of descriptor bytes (REPORT_COUNT value fits in 1 byte for
+-// both 63 and 200), verified at compile time via static_assert below.
+-
+-#define USB_RAW_HID_REPORT_SIZE 63  // 63 data bytes + 1 report ID = 64-byte USB packet
+-
+-// Probe: measures the exact byte-size of the BLE Raw HID tail in the descriptor.
+-static const uint8_t ble_rawhid_tail_probe[] = {
+-    TUD_HID_REPORT_DESC_GENERIC_INOUT_DYGMA(OUTPUT_REPORT_LEN_RAW, RAW_USAGE_SONSEI,
+-                                            HID_REPORT_ID(REPORT_ID_RAW))
+-};
+-
+-// Replacement: 63-byte Raw HID section for USB
+-static const uint8_t usb_rawhid_tail[] = {
++namespace {
++const uint8_t usb_descriptor[] = {
++    HID_DEFY_COMMON_REPORT_DESCRIPTOR, PLOVER_HID_DESCRIPTOR,
+     TUD_HID_REPORT_DESC_GENERIC_INOUT_DYGMA(USB_RAW_HID_REPORT_SIZE, RAW_USAGE_SONSEI,
+-                                            HID_REPORT_ID(REPORT_ID_RAW))
++                                           HID_REPORT_ID(REPORT_ID_RAW))
++};
++const uint8_t ble_descriptor[] = {
++    HID_DEFY_COMMON_REPORT_DESCRIPTOR, PLOVER_HID_DESCRIPTOR,
++    TUD_HID_REPORT_DESC_GENERIC_INOUT_DYGMA(OUTPUT_REPORT_LEN_RAW, RAW_USAGE_SONSEI,
++                                           HID_REPORT_ID(REPORT_ID_RAW))
+ };
+-
+-// Compile-time guard: the swap requires both sections to have equal byte count.
+-static_assert(sizeof(ble_rawhid_tail_probe) == sizeof(usb_rawhid_tail),
+-    "BLE and USB Raw HID descriptor sections must have equal byte count for the tail-swap");
+-
+-static uint8_t usb_desc_buf[sizeof(hid_report_descriptor_sonsei)];
+-static bool    usb_desc_ready = false;
+-
+-static void build_usb_descriptor()
+-{
+-    if (usb_desc_ready) return;
+-    const size_t base_len = sizeof(hid_report_descriptor_sonsei) - sizeof(ble_rawhid_tail_probe);
+-    memcpy(usb_desc_buf,            hid_report_descriptor_sonsei, base_len);
+-    memcpy(usb_desc_buf + base_len, usb_rawhid_tail,              sizeof(usb_rawhid_tail));
+-    usb_desc_ready = true;
+ }
+ 
+-void hid_report_descriptor_usb_get( const uint8_t ** pp_desc, uint32_t * p_desc_len )
+-{
+-    build_usb_descriptor();
+-    *pp_desc    = usb_desc_buf;
+-    *p_desc_len = sizeof(usb_desc_buf);
++void hid_report_descriptor_usb_get(const uint8_t **data, uint32_t *length) {
++    *data = usb_descriptor;
++    *length = sizeof(usb_descriptor);
+ }
+-
+-void hid_report_descriptor_ble_get( const uint8_t ** pp_desc, uint32_t * p_desc_len )
+-{
+-    /* Get the valid descriptor */
+-    hid_report_descriptor_get( pp_desc, p_desc_len );
++void hid_report_descriptor_ble_get(const uint8_t **data, uint32_t *length) {
++    *data = ble_descriptor;
++    *length = sizeof(ble_descriptor);
++}
++void hid_report_descriptor_get(const uint8_t **data, uint32_t *length) {
++    hid_report_descriptor_ble_get(data, length);
+ }
+diff --git a/src/plover_hid_transport.cpp b/src/plover_hid_transport.cpp
+new file mode 100644
+index 0000000..c51a8b6
+--- /dev/null
++++ b/src/plover_hid_transport.cpp
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "PloverHIDTransport.h"
++#include "PloverHIDProtocol.h"
++#include "hidDefy.h"
++#include "Ble_composite_dev.h"
++
++namespace {
++uint32_t usb_generation = 1;
++uint32_t generation = 1;
++uint32_t previous_epoch = 0;
++uint8_t previous_transport = 0;
++uint8_t transport() {
++  if (ble_connected()) return 2;
++  return TinyUSBDevice.mounted() && !TinyUSBDevice.suspended() ? 1 : 0;
++}
++}
++extern "C" void tud_mount_cb() { ++usb_generation; }
++extern "C" void tud_umount_cb() { ++usb_generation; }
++extern "C" void tud_suspend_cb(bool) { ++usb_generation; }
++extern "C" void tud_resume_cb() { ++usb_generation; }
++namespace ploverhid {
++uint32_t connectionGeneration() {
++  const uint8_t selected = transport();
++  const uint32_t epoch = selected == 2 ? ble_hid_connection_generation() : usb_generation;
++  if (selected != previous_transport || epoch != previous_epoch) {
++    ++generation;
++    if (!generation) ++generation;
++    previous_transport = selected;
++    previous_epoch = epoch;
++  }
++  return selected ? generation : 0;
++}
++SendResult sendReport(const uint8_t *report, uint32_t expected_generation) {
++  if (connectionGeneration() != expected_generation) return SendResult::Retry;
++  // Bypass the common FIFO: PloverHID owns ordering and connection recovery.
++  if (transport() == 2) {
++    const int8_t result = ble_send_plover_report(report);
++    return result > 0 ? SendResult::Accepted : result < 0 ? SendResult::Fault : SendResult::Retry;
++  }
++  if (transport() != 1 || !HID().usb_hid.ready()) return SendResult::Retry;
++  return HID().usb_hid.sendReport(PLOVER_HID_REPORT_ID, report, PLOVER_HID_REPORT_SIZE)
++    ? SendResult::Accepted : SendResult::Retry;
++}
++}
+diff --git a/tests/verify_descriptors.py b/tests/verify_descriptors.py
+new file mode 100644
+index 0000000..7313844
+--- /dev/null
++++ b/tests/verify_descriptors.py
+@@ -0,0 +1,63 @@
++"""Verify the actual compiled Sonsei USB/BLE descriptors, including Bazecor reports.
++
++Usage: python3 tests/verify_descriptors.py build/ploverhid-release/obj/hid_report_descriptor.o
++Only Python's standard library is required. Reads ELF32 little-endian objects.
++"""
++from pathlib import Path
++import struct
++import sys
++
++
++def sections(path):
++    data = Path(path).read_bytes()
++    assert data[:6] == b'\x7fELF\x01\x01'
++    header = struct.unpack_from('<16sHHIIIIIHHHHHH', data)
++    offset, stride, count, names_index = header[6], header[11], header[12], header[13]
++    entries = [struct.unpack_from('<IIIIIIIIII', data, offset + i * stride) for i in range(count)]
++    names_entry = entries[names_index]
++    names = data[names_entry[4]:names_entry[4] + names_entry[5]]
++    return {names[e[0]:].split(b'\0', 1)[0].decode(): data[e[4]:e[4] + e[5]] for e in entries}
++
++
++def reports(descriptor):
++    page = usage = report_id = size = count = depth = 0
++    bits = {}
++    collections = []
++    cursor = 0
++    while cursor < len(descriptor):
++        prefix = descriptor[cursor]
++        cursor += 1
++        assert prefix != 0xfe
++        length = (prefix & 3) if (prefix & 3) != 3 else 4
++        assert cursor + length <= len(descriptor)
++        value = int.from_bytes(descriptor[cursor:cursor + length], 'little')
++        cursor += length
++        tag = prefix & 0xfc
++        if tag == 0x04: page = value
++        elif tag == 0x08: usage = value
++        elif tag == 0x84: report_id = value
++        elif tag == 0x74: size = value
++        elif tag == 0x94: count = value
++        elif tag == 0xa0:
++            if depth == 0: collections.append((page, usage, value))
++            depth += 1
++        elif tag == 0xc0:
++            assert depth > 0
++            depth -= 1
++        elif tag in (0x80, 0x90, 0xb0):
++            bits[report_id, tag] = bits.get((report_id, tag), 0) + size * count
++    assert depth == 0
++    assert (0xff50, 0x4c56, 1) in collections, 'Plover must be a top-level Application collection'
++    assert bits[0x50, 0x80] == 64
++    assert {key[0] for key in bits} == {1, 2, 3, 4, 5, 0x50}
++    return bits
++
++
++compiled = sections(sys.argv[1])
++usb = reports(compiled['.rodata._ZN12_GLOBAL__N_1L14usb_descriptorE'])
++ble = reports(compiled['.rodata._ZN12_GLOBAL__N_1L14ble_descriptorE'])
++for tag in (0x80, 0x90):
++    assert usb[5, tag] == 63 * 8, 'USB configuration reports must fit a 64-byte packet including ID'
++    assert ble[5, tag] == 200 * 8, 'BLE configuration reports must remain 200 bytes'
++assert {k: v for k, v in usb.items() if k[0] != 5} == {k: v for k, v in ble.items() if k[0] != 5}
++print('Compiled Sonsei USB/BLE Plover and configuration descriptors passed.')

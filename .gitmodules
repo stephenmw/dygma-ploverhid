@@ -1,0 +1,3 @@
+[submodule "NeuronWireless_sonsei"]
+	path = NeuronWireless_sonsei
+	url = https://github.com/Dygmalab/NeuronWireless_sonsei.git

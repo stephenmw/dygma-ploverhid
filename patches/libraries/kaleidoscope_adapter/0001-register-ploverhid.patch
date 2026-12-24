@@ -1,0 +1,22 @@
+diff --git a/fal/ll/kbdfal_ll_base.cpp b/fal/ll/kbdfal_ll_base.cpp
+index 11c4c89..36b14fd 100644
+--- a/fal/ll/kbdfal_ll_base.cpp
++++ b/fal/ll/kbdfal_ll_base.cpp
+@@ -33,6 +33,7 @@
+ #include "Kaleidoscope-KeyRoleManager.h"
+ #include "Kaleidoscope-LayerFocus.h"
+ #include "Kaleidoscope.h"
++#include "Kaleidoscope-PloverHID.h"
+ 
+ #include "kaleidoscope/device/dygma/keyboardManager/universalModules/Focus.h"
+ #include "kaleidoscope/Runtime.h"
+@@ -60,7 +61,8 @@ KALEIDOSCOPE_INIT_PLUGINS
+     /*Overlay key plugin — must precede KbdInterface to consume OVERLAY_KEY events first*/
+     OverlayKey,
+     /*Keyboard API interface*/
+-    KbdInterface
++    KbdInterface,
++    PloverHID
+ );
+ 
+ result_t kbdfal_ll_base_init( void )

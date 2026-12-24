@@ -1,0 +1,42 @@
+# sonsei-ploverhid
+
+Patch repository for adding PloverHID (Steno) support to Dygma's `NeuronWireless_sonsei` firmware without maintaining forks of every nested submodule.
+
+## Structure
+
+- `NeuronWireless_sonsei/` — Single Git submodule pointing to upstream `Dygmalab/NeuronWireless_sonsei` (which recursively pulls all upstream Dygmalab submodules).
+- `patches/` — Minimal PloverHID patches organized by target repository path:
+  - `patches/NeuronWireless_sonsei/0001-ploverhid-support.patch`
+  - `patches/libraries/0001-ploverhid-plugin.patch`
+  - `patches/libraries/Ble_composite_dev/0001-ploverhid-ble-reports.patch`
+  - `patches/libraries/kaleidoscope_adapter/0001-register-ploverhid.patch`
+  - `patches/libraries/kaleidoscope_adapter/kaleidoscope/0001-bypass-tap-hold-queues.patch`
+- `scripts/apply-patches.sh` — Apply, check, or reset patches across the submodule tree.
+
+## Usage
+
+Initialize the upstream submodule tree:
+
+```sh
+git submodule update --init --recursive
+```
+
+Apply all PloverHID patches:
+
+```sh
+./scripts/apply-patches.sh apply
+```
+
+Check patch status or reset back to clean upstream:
+
+```sh
+./scripts/apply-patches.sh status
+./scripts/apply-patches.sh reset
+```
+
+## Upgrading Upstream Firmware
+
+1. Reset any applied patches: `./scripts/apply-patches.sh reset`
+2. Fetch and checkout the new upstream release inside `NeuronWireless_sonsei/` and run `git submodule update --init --recursive`.
+3. Test patch compatibility: `./scripts/apply-patches.sh check`
+4. Apply patches (`./scripts/apply-patches.sh apply`), resolve any conflicts, and refresh affected `.patch` files.

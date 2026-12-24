@@ -1,0 +1,25 @@
+diff --git a/src/kaleidoscope/plugin/KeyRoleManager.cpp b/src/kaleidoscope/plugin/KeyRoleManager.cpp
+index c44768f..565cc50 100644
+--- a/src/kaleidoscope/plugin/KeyRoleManager.cpp
++++ b/src/kaleidoscope/plugin/KeyRoleManager.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "kbdfal_ll_memory.h"
+ #include "KeyRoleManager.h"
++#include "PloverHIDProtocol.h"
+ 
+ #include "Kaleidoscope-Ranges.h"
+ #include "kaleidoscope/key_defs.h"
+@@ -574,6 +575,12 @@ void KeyRoleManager::transform_keymap_superkeys_to_qukeys()
+ 
+ EventHandlerResult KeyRoleManager::onKeyswitchEvent(Key &mapped_key, KeyAddr key_addr, uint8_t keyState)
+ {
++    // Let steno events reach later plugins without tap/hold queuing.
++    if (mapped_key.getRaw() >= PLOVER_HID_FIRST && mapped_key.getRaw() <= PLOVER_HID_LAST)
++    {
++        return EventHandlerResult::OK;
++    }
++
+     if (qukeys.onKeyswitchEvent(mapped_key, key_addr, keyState) == EventHandlerResult::EVENT_CONSUMED)
+     {
+         return EventHandlerResult::EVENT_CONSUMED;

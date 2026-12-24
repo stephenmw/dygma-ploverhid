@@ -1,0 +1,734 @@
+diff --git a/KeyboardioHID/src/hidDefy.h b/KeyboardioHID/src/hidDefy.h
+index e703767..b207e6a 100644
+--- a/KeyboardioHID/src/hidDefy.h
++++ b/KeyboardioHID/src/hidDefy.h
+@@ -197,7 +197,7 @@ HID_COLLECTION_END                            \
+ #define KEYBITS_PADDING
+ #endif
+ 
+-#define HID_DEFY_REPORT_DESCRIPTOR( usage_raw ) {                                                                                           \
++#define HID_DEFY_COMMON_REPORT_DESCRIPTOR \
+     D_USAGE_PAGE, D_PAGE_GENERIC_DESKTOP, D_USAGE, D_USAGE_KEYBOARD, D_COLLECTION, D_APPLICATION, D_REPORT_ID, HID_REPORTID_NKRO_KEYBOARD,      \
+     D_USAGE_PAGE, D_PAGE_KEYBOARD,                                                                                                              \
+                                                                                                                                                 \
+@@ -227,8 +227,11 @@ HID_COLLECTION_END                            \
+                                                                                                                                                 \
+     TUD_HID_REPORT_DESC_MOUSE(HID_REPORT_ID(REPORT_ID_MOUSE)),                                                                                  \
+     TUD_HID_REPORT_DESC_CONSUMER_DYGMA(HID_REPORT_ID(REPORT_ID_CONSUMER_CONTROL)),                                                              \
+-    TUD_HID_REPORT_DESC_SYSTEM_CONTROL(HID_REPORT_ID(REPORT_ID_SYSTEM_CONTROL)),                                                                \
+-    TUD_HID_REPORT_DESC_GENERIC_INOUT_DYGMA(OUTPUT_REPORT_LEN_RAW, usage_raw, HID_REPORT_ID(REPORT_ID_RAW))                                                      \
++    TUD_HID_REPORT_DESC_SYSTEM_CONTROL(HID_REPORT_ID(REPORT_ID_SYSTEM_CONTROL))
++
++#define HID_DEFY_REPORT_DESCRIPTOR(usage_raw) { \
++    HID_DEFY_COMMON_REPORT_DESCRIPTOR, \
++    TUD_HID_REPORT_DESC_GENERIC_INOUT_DYGMA(OUTPUT_REPORT_LEN_RAW, usage_raw, HID_REPORT_ID(REPORT_ID_RAW)) \
+ }
+ 
+ #endif // HID_h
+diff --git a/PloverHID/Kaleidoscope-PloverHID.h b/PloverHID/Kaleidoscope-PloverHID.h
+new file mode 100644
+index 0000000..d241697
+--- /dev/null
++++ b/PloverHID/Kaleidoscope-PloverHID.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <Kaleidoscope.h>
++#include <Kaleidoscope-Ranges.h>
++#include "PloverHIDProtocol.h"
++#include "PloverHIDState.h"
++static_assert(kaleidoscope::ranges::KALEIDOSCOPE_SAFE_START < PLOVER_HID_FIRST,
++              "PloverHID codes must not overlap persisted Kaleidoscope ranges");
++#define Key_PloverHID(index) Key(uint16_t(PLOVER_HID_FIRST + (index)))
++namespace kaleidoscope { namespace plugin {
++class PloverHID : public Plugin {
++ public:
++  EventHandlerResult onKeyswitchEvent(Key &key, KeyAddr address, uint8_t state);
++  EventHandlerResult beforeEachCycle();
++  EventHandlerResult afterEachCycle();
++  EventHandlerResult onFocusEvent(const char *command);
++ private:
++  void flush();
++  ploverhid::State<KeyAddr::upper_limit> state_;
++};
++}}
++extern kaleidoscope::plugin::PloverHID PloverHID;
+diff --git a/PloverHID/PloverHID.cpp b/PloverHID/PloverHID.cpp
+new file mode 100644
+index 0000000..f59055a
+--- /dev/null
++++ b/PloverHID/PloverHID.cpp
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "Kaleidoscope-PloverHID.h"
++#include <Kaleidoscope-FocusSerial.h>
++#include "PloverHIDTransport.h"
++namespace kaleidoscope { namespace plugin {
++EventHandlerResult PloverHID::onKeyswitchEvent(Key &key, KeyAddr address, uint8_t flags) {
++  const bool plv = key.getRaw() >= PLOVER_HID_FIRST && key.getRaw() <= PLOVER_HID_LAST;
++  const bool owned = address.isValid() && state_.owns(address.toInt());
++  if (!plv && !owned) return EventHandlerResult::OK;
++  if (!address.isValid() || (flags & INJECTED)) return EventHandlerResult::EVENT_CONSUMED;
++  state_.connection(ploverhid::connectionGeneration());
++  if (keyToggledOff(flags)) state_.release(address.toInt());
++  else if (keyToggledOn(flags) && plv) state_.press(address.toInt(), key.getRaw() - PLOVER_HID_FIRST);
++  return EventHandlerResult::EVENT_CONSUMED;
++}
++EventHandlerResult PloverHID::beforeEachCycle() {
++  state_.connection(ploverhid::connectionGeneration());
++  flush();
++  return EventHandlerResult::OK;
++}
++EventHandlerResult PloverHID::afterEachCycle() {
++  // Also reconcile physical releases masked before plugin hooks.
++  for (uint8_t i = 0; i < KeyAddr::upper_limit; ++i)
++    if (state_.owns(i) && !Runtime.device().isKeyswitchPressed(KeyAddr(i))) state_.release(i);
++  state_.connection(ploverhid::connectionGeneration());
++  flush();
++  return EventHandlerResult::OK;
++}
++void PloverHID::flush() {
++  const uint32_t generation = ploverhid::connectionGeneration();
++  state_.connection(generation);
++  bool fault = false;
++  state_.flush([&](const uint8_t *report) {
++    const auto result = ploverhid::sendReport(report, generation);
++    fault = result == ploverhid::SendResult::Fault;
++    return result == ploverhid::SendResult::Accepted;
++  });
++  if (fault) state_.deliveryFault();
++}
++EventHandlerResult PloverHID::onFocusEvent(const char *command) {
++  if (::Focus.handleHelp(command, "ploverhid.version\nploverhid.faults")) return EventHandlerResult::OK;
++  if (strcmp(command, "ploverhid.version") == 0) ::Focus.send(uint8_t(1));
++  else if (strcmp(command, "ploverhid.faults") == 0) ::Focus.send(state_.faults());
++  else return EventHandlerResult::OK;
++  return EventHandlerResult::EVENT_CONSUMED;
++}
++}}
++kaleidoscope::plugin::PloverHID PloverHID;
+diff --git a/PloverHID/PloverHIDProtocol.h b/PloverHID/PloverHIDProtocol.h
+new file mode 100644
+index 0000000..1ae2c36
+--- /dev/null
++++ b/PloverHID/PloverHIDProtocol.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <stdint.h>
++#define PLOVER_HID_REPORT_ID 0x50
++#define PLOVER_HID_REPORT_SIZE 8
++// Explicit allocation: does not move Kaleidoscope's existing persisted ranges.
++#define PLOVER_HID_FIRST 0xE000
++#define PLOVER_HID_LAST (PLOVER_HID_FIRST + 63)
++// macOS publishes this usage to HIDAPI only as an Application collection.
++// Keep the Plover usage and report format; a Logical collection is not discoverable.
++#define PLOVER_HID_DESCRIPTOR \
++  0x06, 0x50, 0xff, 0x0a, 0x56, 0x4c, 0xa1, 0x01, \
++  0x85, PLOVER_HID_REPORT_ID, 0x15, 0x00, 0x25, 0x01, \
++  0x75, 0x01, 0x95, 0x40, 0x05, 0x0a, 0x19, 0x00, \
++  0x29, 0x3f, 0x81, 0x02, 0xc0
+diff --git a/PloverHID/PloverHIDState.h b/PloverHID/PloverHIDState.h
+new file mode 100644
+index 0000000..2766972
+--- /dev/null
++++ b/PloverHID/PloverHIDState.h
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++namespace ploverhid {
++// A physical-key state machine; the sender accepts a complete eight-byte report.
++// The fixed queue bounds RAM and never coalesces press/release transitions.
++template <size_t Keys, size_t Capacity = 64>
++class State {
++ public:
++  State() { memset(owners_, 0xff, sizeof(owners_)); }
++  bool owns(size_t address) const { return address < Keys && owners_[address] != 0xff; }
++  uint32_t faults() const { return faults_; }
++  void deliveryFault() { ++faults_; recover(); }
++  void connection(uint32_t generation) {
++    if (generation == generation_) return;
++    generation_ = generation;
++    recover();
++  }
++  void press(size_t address, uint8_t key) {
++    if (address >= Keys || key >= 64 || owns(address)) return;
++    owners_[address] = key;
++    if (!generation_ || barrier_) { barrier_ = true; return; }
++    if (counts_[key]++ == 0) {
++      bitmap_[key / 8] |= uint8_t(1u << (7 - key % 8));
++      enqueue();
++    }
++  }
++  void release(size_t address) {
++    if (!owns(address)) return;
++    const uint8_t key = owners_[address];
++    owners_[address] = 0xff;
++    if (barrier_) return;
++    if (counts_[key] && --counts_[key] == 0) {
++      bitmap_[key / 8] &= uint8_t(~(1u << (7 - key % 8)));
++      enqueue();
++    }
++  }
++  template <typename Sender> void flush(Sender send) {
++    if (!generation_) return;
++    if (baseline_) {
++      const uint8_t zero[8] = {};
++      if (!send(zero)) return;
++      baseline_ = false;
++    }
++    if (barrier_) {
++      for (size_t i = 0; i < Keys; ++i) if (owns(i)) return;
++      barrier_ = false;
++    }
++    // One report per scan, so a slow host cannot monopolize the scan loop.
++    if (size_ && send(queue_[head_])) {
++      head_ = (head_ + 1) % Capacity;
++      --size_;
++    }
++  }
++ private:
++  void recover() {
++    head_ = size_ = 0;
++    memset(counts_, 0, sizeof(counts_));
++    memset(bitmap_, 0, sizeof(bitmap_));
++    baseline_ = barrier_ = true;
++  }
++  void enqueue() {
++    if (size_ == Capacity) { deliveryFault(); return; }
++    memcpy(queue_[(head_ + size_) % Capacity], bitmap_, 8);
++    ++size_;
++  }
++  uint8_t owners_[Keys];
++  uint8_t counts_[64] = {};
++  uint8_t bitmap_[8] = {};
++  uint8_t queue_[Capacity][8] = {};
++  size_t head_ = 0, size_ = 0;
++  uint32_t generation_ = 0, faults_ = 0;
++  bool baseline_ = true, barrier_ = true;
++};
++}
+diff --git a/PloverHID/PloverHIDTransport.h b/PloverHID/PloverHIDTransport.h
+new file mode 100644
+index 0000000..95984d9
+--- /dev/null
++++ b/PloverHID/PloverHIDTransport.h
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <stdint.h>
++namespace ploverhid {
++uint32_t connectionGeneration();
++enum class SendResult { Accepted, Retry, Fault };
++SendResult sendReport(const uint8_t *report, uint32_t generation);
++}
+diff --git a/PloverHID/contract.json b/PloverHID/contract.json
+new file mode 100644
+index 0000000..8783967
+--- /dev/null
++++ b/PloverHID/contract.json
+@@ -0,0 +1,322 @@
++[
++  {
++    "index": 0,
++    "code": 57344,
++    "name": "S1-"
++  },
++  {
++    "index": 1,
++    "code": 57345,
++    "name": "T-"
++  },
++  {
++    "index": 2,
++    "code": 57346,
++    "name": "K-"
++  },
++  {
++    "index": 3,
++    "code": 57347,
++    "name": "P-"
++  },
++  {
++    "index": 4,
++    "code": 57348,
++    "name": "W-"
++  },
++  {
++    "index": 5,
++    "code": 57349,
++    "name": "H-"
++  },
++  {
++    "index": 6,
++    "code": 57350,
++    "name": "R-"
++  },
++  {
++    "index": 7,
++    "code": 57351,
++    "name": "A-"
++  },
++  {
++    "index": 8,
++    "code": 57352,
++    "name": "O-"
++  },
++  {
++    "index": 9,
++    "code": 57353,
++    "name": "*1"
++  },
++  {
++    "index": 10,
++    "code": 57354,
++    "name": "-E"
++  },
++  {
++    "index": 11,
++    "code": 57355,
++    "name": "-U"
++  },
++  {
++    "index": 12,
++    "code": 57356,
++    "name": "-F"
++  },
++  {
++    "index": 13,
++    "code": 57357,
++    "name": "-R"
++  },
++  {
++    "index": 14,
++    "code": 57358,
++    "name": "-P"
++  },
++  {
++    "index": 15,
++    "code": 57359,
++    "name": "-B"
++  },
++  {
++    "index": 16,
++    "code": 57360,
++    "name": "-L"
++  },
++  {
++    "index": 17,
++    "code": 57361,
++    "name": "-G"
++  },
++  {
++    "index": 18,
++    "code": 57362,
++    "name": "-T"
++  },
++  {
++    "index": 19,
++    "code": 57363,
++    "name": "-S"
++  },
++  {
++    "index": 20,
++    "code": 57364,
++    "name": "-D"
++  },
++  {
++    "index": 21,
++    "code": 57365,
++    "name": "-Z"
++  },
++  {
++    "index": 22,
++    "code": 57366,
++    "name": "#1"
++  },
++  {
++    "index": 23,
++    "code": 57367,
++    "name": "S2-"
++  },
++  {
++    "index": 24,
++    "code": 57368,
++    "name": "*2"
++  },
++  {
++    "index": 25,
++    "code": 57369,
++    "name": "*3"
++  },
++  {
++    "index": 26,
++    "code": 57370,
++    "name": "*4"
++  },
++  {
++    "index": 27,
++    "code": 57371,
++    "name": "#2"
++  },
++  {
++    "index": 28,
++    "code": 57372,
++    "name": "#3"
++  },
++  {
++    "index": 29,
++    "code": 57373,
++    "name": "#4"
++  },
++  {
++    "index": 30,
++    "code": 57374,
++    "name": "#5"
++  },
++  {
++    "index": 31,
++    "code": 57375,
++    "name": "#6"
++  },
++  {
++    "index": 32,
++    "code": 57376,
++    "name": "#7"
++  },
++  {
++    "index": 33,
++    "code": 57377,
++    "name": "#8"
++  },
++  {
++    "index": 34,
++    "code": 57378,
++    "name": "#9"
++  },
++  {
++    "index": 35,
++    "code": 57379,
++    "name": "#A"
++  },
++  {
++    "index": 36,
++    "code": 57380,
++    "name": "#B"
++  },
++  {
++    "index": 37,
++    "code": 57381,
++    "name": "#C"
++  },
++  {
++    "index": 38,
++    "code": 57382,
++    "name": "X1"
++  },
++  {
++    "index": 39,
++    "code": 57383,
++    "name": "X2"
++  },
++  {
++    "index": 40,
++    "code": 57384,
++    "name": "X3"
++  },
++  {
++    "index": 41,
++    "code": 57385,
++    "name": "X4"
++  },
++  {
++    "index": 42,
++    "code": 57386,
++    "name": "X5"
++  },
++  {
++    "index": 43,
++    "code": 57387,
++    "name": "X6"
++  },
++  {
++    "index": 44,
++    "code": 57388,
++    "name": "X7"
++  },
++  {
++    "index": 45,
++    "code": 57389,
++    "name": "X8"
++  },
++  {
++    "index": 46,
++    "code": 57390,
++    "name": "X9"
++  },
++  {
++    "index": 47,
++    "code": 57391,
++    "name": "X10"
++  },
++  {
++    "index": 48,
++    "code": 57392,
++    "name": "X11"
++  },
++  {
++    "index": 49,
++    "code": 57393,
++    "name": "X12"
++  },
++  {
++    "index": 50,
++    "code": 57394,
++    "name": "X13"
++  },
++  {
++    "index": 51,
++    "code": 57395,
++    "name": "X14"
++  },
++  {
++    "index": 52,
++    "code": 57396,
++    "name": "X15"
++  },
++  {
++    "index": 53,
++    "code": 57397,
++    "name": "X16"
++  },
++  {
++    "index": 54,
++    "code": 57398,
++    "name": "X17"
++  },
++  {
++    "index": 55,
++    "code": 57399,
++    "name": "X18"
++  },
++  {
++    "index": 56,
++    "code": 57400,
++    "name": "X19"
++  },
++  {
++    "index": 57,
++    "code": 57401,
++    "name": "X20"
++  },
++  {
++    "index": 58,
++    "code": 57402,
++    "name": "X21"
++  },
++  {
++    "index": 59,
++    "code": 57403,
++    "name": "X22"
++  },
++  {
++    "index": 60,
++    "code": 57404,
++    "name": "X23"
++  },
++  {
++    "index": 61,
++    "code": 57405,
++    "name": "X24"
++  },
++  {
++    "index": 62,
++    "code": 57406,
++    "name": "X25"
++  },
++  {
++    "index": 63,
++    "code": 57407,
++    "name": "X26"
++  }
++]
+diff --git a/PloverHID/tests/descriptor_test.cpp b/PloverHID/tests/descriptor_test.cpp
+new file mode 100644
+index 0000000..85d909a
+--- /dev/null
++++ b/PloverHID/tests/descriptor_test.cpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "PloverHIDProtocol.h"
++#include <cassert>
++#include <cstdio>
++
++int main() {
++  const uint8_t descriptor[] = { PLOVER_HID_DESCRIPTOR };
++  unsigned page = 0, usage = 0, report_id = 0, size = 0, count = 0;
++  unsigned depth = 0, input_bits = 0;
++  bool discoverable = false;
++  for (unsigned i = 0; i < sizeof(descriptor);) {
++    const unsigned prefix = descriptor[i++];
++    const unsigned length = (prefix & 3) == 3 ? 4 : prefix & 3;
++    assert(i + length <= sizeof(descriptor));
++    unsigned value = 0;
++    for (unsigned j = 0; j < length; ++j) value |= unsigned(descriptor[i++]) << (8 * j);
++    switch (prefix & 0xfc) {
++      case 0x04: page = value; break;
++      case 0x08: usage = value; break;
++      case 0x84: report_id = value; break;
++      case 0x74: size = value; break;
++      case 0x94: count = value; break;
++      case 0xa0:
++        if (depth == 0 && page == 0xff50 && usage == 0x4c56) {
++          // macOS does not publish this usage for a top-level Logical collection.
++          discoverable = value == 1;
++        }
++        ++depth;
++        break;
++      case 0x80:
++        assert(report_id == 0x50);
++        input_bits += size * count;
++        break;
++      case 0xc0: assert(depth > 0); --depth; break;
++    }
++  }
++  assert(depth == 0);
++  assert(discoverable && "PloverHID must expose an Application collection for macOS discovery");
++  assert(input_bits == 64);
++  std::puts("PloverHID discovery descriptor and 64-bit report passed.");
++}
+diff --git a/PloverHID/tests/report_dump.cpp b/PloverHID/tests/report_dump.cpp
+new file mode 100644
+index 0000000..04ec679
+--- /dev/null
++++ b/PloverHID/tests/report_dump.cpp
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "PloverHIDState.h"
++#include "PloverHIDProtocol.h"
++#include <cstdio>
++int main() {
++  ploverhid::State<80> state;
++  state.connection(1);
++  state.flush([](const uint8_t *) { return true; });
++  for (uint8_t key = 0; key < 64; ++key) {
++    state.press(0, key);
++    state.flush([](const uint8_t *report) {
++      std::printf("%02x", PLOVER_HID_REPORT_ID);
++      for (int i = 0; i < 8; ++i) std::printf("%02x", report[i]);
++      std::puts("");
++      return true;
++    });
++    state.release(0);
++    state.flush([](const uint8_t *) { return true; });
++  }
++}
+diff --git a/PloverHID/tests/state_test.cpp b/PloverHID/tests/state_test.cpp
+new file mode 100644
+index 0000000..3a0c14a
+--- /dev/null
++++ b/PloverHID/tests/state_test.cpp
+@@ -0,0 +1,62 @@
++#include "PloverHIDState.h"
++#include <cassert>
++#include <array>
++#include <vector>
++using Report = std::array<uint8_t, 8>;
++int main() {
++  ploverhid::State<60> state;
++  std::vector<Report> reports;
++  auto send = [&](const uint8_t *data) { Report r{}; std::copy(data, data + 8, r.begin()); reports.push_back(r); return true; };
++  state.connection(1);
++  state.flush(send);
++  state.press(60, 0); // address outside Sonsei matrix is ignored
++  state.press(59, 64); // index outside protocol is ignored
++  assert(!state.owns(59) && !state.owns(60));
++  state.press(0, 0);
++  state.press(1, 0);
++  state.release(0);
++  state.flush(send);
++  assert(reports.size() == 2 && reports.back()[0] == 0x80);
++  state.release(1);
++  state.flush(send);
++  assert(reports.size() == 3 && reports.back() == Report{});
++  state.press(59, 63);
++  state.flush([](const uint8_t *) { return false; });
++  state.release(59);
++  state.flush(send);
++  assert(reports.back()[7] == 1);
++  state.flush(send);
++  assert(reports.back() == Report{});
++  state.press(3, 7);
++  state.connection(2); // queued input must never cross connections
++  state.flush(send);
++  assert(reports.back() == Report{});
++  state.press(4, 8); // new presses during the barrier are suppressed too
++  state.release(3);
++  state.flush(send);
++  state.release(4);
++  state.flush(send);
++  const auto count = reports.size();
++  state.press(4, 8);
++  state.press(4, 8); // repeated held event is not another physical press
++  state.flush(send);
++  assert(reports.size() == count + 1 && reports.back()[1] == 0x80);
++  state.release(4);
++  state.release(4);
++  state.flush(send);
++  assert(reports.back() == Report{});
++  ploverhid::State<60, 2> bounded;
++  bounded.connection(1);
++  bounded.flush(send);
++  bounded.press(0, 0);
++  bounded.release(0);
++  bounded.press(0, 0); // overflow must recover, not emit a truncated stroke
++  assert(bounded.faults() == 1);
++  bounded.flush(send);
++  assert(reports.back() == Report{});
++  bounded.release(0);
++  bounded.flush(send);
++  bounded.press(0, 22);
++  bounded.flush(send);
++  assert(reports.back()[2] == 2);
++}
+diff --git a/PloverHID/tests/verify_with_plover.py b/PloverHID/tests/verify_with_plover.py
+new file mode 100644
+index 0000000..14ce528
+--- /dev/null
++++ b/PloverHID/tests/verify_with_plover.py
+@@ -0,0 +1,31 @@
++"""Decode real firmware-state reports using an installed, unmodified Plover.
++
++Run with Plover's Python and pass the compiled report_dump executable.
++This verifies the wire mapping, not USB/Bluetooth hardware interoperability.
++"""
++import json
++from pathlib import Path
++import subprocess
++import sys
++from plover.machine.plover_hid import PloverHid, STENO_KEY_CHART
++
++contract = json.loads((Path(__file__).parent.parent / 'contract.json').read_text())
++assert [entry['index'] for entry in contract] == list(range(64))
++assert [entry['code'] for entry in contract] == list(range(0xE000, 0xE040))
++assert [entry['name'] for entry in contract] == list(STENO_KEY_CHART)
++
++class IdentityKeymap:
++    def keys_to_actions(self, keys):
++        return keys
++
++host = object.__new__(PloverHid)
++host.keymap = IdentityKeymap()
++received = []
++host._notify = received.append
++reports = subprocess.check_output([sys.argv[1]], text=True).splitlines()
++assert len(reports) == 64
++for entry, report in zip(contract, reports):
++    received.clear()
++    host._send(host._parse(bytes.fromhex(report)))
++    assert received == [[entry['name']]], (entry, report, received)
++print('All 64 firmware reports decoded correctly by installed Plover.')
