@@ -1,6 +1,6 @@
-# sonsei-ploverhid
+# dygma-ploverhid
 
-Patch repository for adding PloverHID (Steno) support to Dygma's `NeuronWireless_sonsei` firmware without maintaining forks of every nested submodule.
+Patch repository for adding PloverHID (Steno) support to Dygma's Bazecor and `NeuronWireless_sonsei` firmware without maintaining forks of every nested submodule.
 
 ## Structure
 

@@ -1,5 +1,5 @@
 {
-  description = "Sonsei PloverHID patch repository, firmware build, and official keyscanner for Bazecor";
+  description = "Dygma PloverHID patch repository for Bazecor and Sonsei firmware";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
 
@@ -41,7 +41,7 @@
           ];
           bazecorStageScript = ''
             if [[ ! -f "$PWD/Bazecor/package.json" || ! -d "$PWD/patches/Bazecor" ]]; then
-              echo "Run this command from the sonsei-ploverhid repository root with Bazecor initialized." >&2
+              echo "Run this command from the dygma-ploverhid repository root with Bazecor initialized." >&2
               exit 1
             fi
             work="$PWD/build/bazecor-work"
@@ -157,7 +157,7 @@
             text = ''
               source="$PWD/NeuronWireless_sonsei/libraries/kaleidoscope_adapter/kaleidoscope"
               if [[ ! -f "$source/tests/Makefile" || $# -gt 1 ]]; then
-                echo "Usage from the sonsei-ploverhid repository root: sonsei-test [tests/path]" >&2
+                echo "Usage from the dygma-ploverhid repository root: sonsei-test [tests/path]" >&2
                 exit 1
               fi
               selection="''${1:-tests}"
@@ -249,7 +249,7 @@
             runtimeInputs = buildTools ++ [ pkgs.git ];
             text = ''
               if [[ ! -f NeuronWireless_sonsei/build/Makefile ]]; then
-                echo "Run sonsei-build from the sonsei-ploverhid repository root." >&2
+                echo "Run sonsei-build from the dygma-ploverhid repository root." >&2
                 exit 1
               fi
               ./scripts/apply-patches.sh apply
