@@ -1,8 +1,7 @@
 diff --git a/fal/ll/kbdfal_ll_base.cpp b/fal/ll/kbdfal_ll_base.cpp
-index 11c4c89..36b14fd 100644
 --- a/fal/ll/kbdfal_ll_base.cpp
 +++ b/fal/ll/kbdfal_ll_base.cpp
-@@ -33,6 +33,7 @@
+@@ -36,6 +36,7 @@
  #include "Kaleidoscope-KeyRoleManager.h"
  #include "Kaleidoscope-LayerFocus.h"
  #include "Kaleidoscope.h"
@@ -10,13 +9,12 @@ index 11c4c89..36b14fd 100644
  
  #include "kaleidoscope/device/dygma/keyboardManager/universalModules/Focus.h"
  #include "kaleidoscope/Runtime.h"
-@@ -60,7 +61,8 @@ KALEIDOSCOPE_INIT_PLUGINS
-     /*Overlay key plugin — must precede KbdInterface to consume OVERLAY_KEY events first*/
-     OverlayKey,
+@@ -72,6 +73,7 @@ KALEIDOSCOPE_INIT_PLUGINS
+     BaseDygma,
      /*Keyboard API interface*/
--    KbdInterface
-+    KbdInterface,
-+    PloverHID
- );
- 
- result_t kbdfal_ll_base_init( void )
+     KbdInterface,
++    PloverHID,
+     /*CapsWord shift — must follow KbdInterface, which looks its key table up by
+       the exact raw value and would miss a key carrying SHIFT_HELD*/
+     CapsWordShift
+

@@ -20,7 +20,7 @@
             unzip -q ${sdkArchive} -d "$out"
           '';
           keyscanner = pkgs.fetchurl {
-            url = "https://github.com/Dygmalab/Firmware-release/releases/download/Sonsei_v1.1.0/keyscanner.bin";
+            url = "https://github.com/Dygmalab/Firmware-release/releases/download/Sonsei_v1.2.0/keyscanner.bin";
             hash = "sha256-4U1HggnMofTcfBY8lO1yJ5Z0bVSTZNZ5FgU2Ca98LAE=";
           };
           buildTools = [ pkgs.gcc-arm-embedded-13 pkgs.gnumake python ];
@@ -189,7 +189,7 @@
           };
           firmware = pkgs.stdenvNoCC.mkDerivation {
             pname = "sonsei-firmware";
-            version = "1.1.0-ploverhid";
+            version = "1.2.0-ploverhid";
 
             # Use path:. so local, recursively initialized submodules are included.
             # Never reuse host SDK symlinks, Git metadata or previous build outputs.
