@@ -4,14 +4,16 @@ Patch repository for adding PloverHID (Steno) support to Dygma's `NeuronWireless
 
 ## Structure
 
-- `NeuronWireless_sonsei/` — Single Git submodule pointing to upstream `Dygmalab/NeuronWireless_sonsei` (which recursively pulls all upstream Dygmalab submodules).
+- `NeuronWireless_sonsei/` — Git submodule pointing to upstream `Dygmalab/NeuronWireless_sonsei` (which recursively pulls all upstream Dygmalab firmware submodules).
+- `Bazecor/` — Git submodule pointing to upstream `Dygmalab/Bazecor`.
 - `patches/` — Minimal PloverHID patches organized by target repository path:
   - `patches/NeuronWireless_sonsei/0001-ploverhid-support.patch`
   - `patches/libraries/0001-ploverhid-plugin.patch`
   - `patches/libraries/Ble_composite_dev/0001-ploverhid-ble-reports.patch`
   - `patches/libraries/kaleidoscope_adapter/0001-register-ploverhid.patch`
   - `patches/libraries/kaleidoscope_adapter/kaleidoscope/0001-bypass-tap-hold-queues.patch`
-- `scripts/apply-patches.sh` — Apply, check, or reset patches across the submodule tree.
+  - `patches/Bazecor/0001-ploverhid-support.patch`
+- `scripts/apply-patches.sh` — Apply, check, or reset patches across all submodules.
 
 ## Usage
 

@@ -203,6 +203,10 @@
                   !(builtins.elem base [ ".git" ".DS_Store" "result" ])
                   && !pkgs.lib.hasPrefix "build/" rel
                   && rel != "build"
+                  && !pkgs.lib.hasPrefix "Bazecor/" rel
+                  && rel != "Bazecor"
+                  && !pkgs.lib.hasPrefix "patches/Bazecor/" rel
+                  && rel != "patches/Bazecor"
                   && rel != "NeuronWireless_sonsei/libraries/SDK"
                   && (!pkgs.lib.hasPrefix "NeuronWireless_sonsei/build/" rel
                     || builtins.elem rel [

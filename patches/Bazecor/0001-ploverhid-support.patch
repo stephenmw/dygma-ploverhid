@@ -1,0 +1,1081 @@
+diff --git a/src/api/backup/Backup.ts b/src/api/backup/Backup.ts
+index 9c72c98b..b943aa56 100644
+--- a/src/api/backup/Backup.ts
++++ b/src/api/backup/Backup.ts
+@@ -220,11 +220,6 @@ export default class Backup {
+       data = backup as unknown as BackupCmd[];
+     } else {
+       data = (backup as BackupType).backup as unknown as BackupCmd[];
+-      const localNeurons = [...neurons];
+-      const index = localNeurons.findIndex(n => n.id === neuronID);
+-      localNeurons[index] = backup.neuron;
+-      localNeurons[index].id = neuronID;
+-      store.set("neurons", localNeurons);
+     }
+     log.info("Checking if statement:", device.device.info.product === "Raise2", backup.neuron.device.info.product === "Raise");
+     if (device.device.info.product === "Raise2" && backup.neuron.device.info.product === "Raise")
+@@ -233,6 +228,15 @@ export default class Backup {
+       data = Backup.convertRaise2ToRaise(backup, device);
+     if (device.device.info.product === "Sonsei" && backup.neuron.device.info.product === "Defy")
+       data = Backup.convertDefyToSonsei(backup, device);
++    // Preflight the whole restore before the first device write.
++    await Promise.all(data.map(entry => device.validateWrite(entry.command, String(entry.data).trim())));
++    if (!Array.isArray(backup)) {
++      const localNeurons = [...neurons];
++      const index = localNeurons.findIndex(n => n.id === neuronID);
++      localNeurons[index] = backup.neuron;
++      localNeurons[index].id = neuronID;
++      store.set("neurons", localNeurons);
++    }
+     // Reorder to ensure superkeys are restored before keymap
+     try {
+       const keymapIdx = data.findIndex((c: BackupCmd) => typeof c.command === "string" && c.command === "keymap.custom");
+@@ -295,6 +299,11 @@ export default class Backup {
+       try {
+         log.info("Restoring all settings");
+         const data = virtual.virtual;
++        await Promise.all(
++          Object.entries(data)
++            .filter(([, entry]) => entry.eraseable)
++            .map(([command, entry]) => device.validateWrite(command, String(entry.data).trim())),
++        );
+ 
+         // Check if we need to convert between different keyboard families
+         const virtualProduct = virtual.device.info.product;
+diff --git a/src/api/comms/Device.ts b/src/api/comms/Device.ts
+index e1c33cc9..b22b05c4 100644
+--- a/src/api/comms/Device.ts
++++ b/src/api/comms/Device.ts
+@@ -3,6 +3,7 @@ import { DeviceClass, DeviceType } from "@Renderer/types/devices";
+ import log from "electron-log/renderer";
+ import { DygmaDeviceType } from "@Renderer/types/dygmaDefs";
+ import { VirtualType } from "@Renderer/types/virtual";
++import { detectPloverCapability, validatePloverWrite, PloverCapability, isPloverKey } from "../ploverhid/ploverhid";
+ import HID from "../hid/hid";
+ import DeviceMap from "./deviceMap";
+ import { ExtHIDInterface } from "./types";
+@@ -262,9 +263,43 @@ class Device implements DeviceClass {
+     });
+   }
+ 
++  async ploverCapability(): Promise<PloverCapability> {
++    if (this.isClosed) return "unknown";
++    // Virtual Defy and Sonsei layouts can use PloverHID without a connected firmware to probe.
++    if (this.type === "virtual") {
++      const product = this.device?.info.product;
++      return product && ["Defy", "Sonsei"].includes(product) ? "supported" : "unknown";
++    }
++    if (!Array.isArray(this.commands?.["help"])) {
++      try {
++        const help = this.type === "hid" ? await Device.HIDhelp(this) : await Device.help(this);
++        this.commands ??= {};
++        this.commands["help"] = help;
++      } catch {
++        return "unknown";
++      }
++    }
++    return detectPloverCapability(this.commands?.["help"], () =>
++      this.type === "hid" ? this.hidRequest("ploverhid.version") : this.request("ploverhid.version"),
++    );
++  }
++
++  async validateWrite(cmd: string, ...args: string[]) {
++    const [command = "", ...inline] = cmd.trim().split(/\s+/);
++    const payload = [...inline, ...args].join(" ").trim();
++    if (!payload || this.type === "virtual") return;
++    if (!["keymap.custom", "superkeys.map", "superkey.map", "macros.map", "eeprom.contents"].includes(command)) return;
++    const needsCapability = command === "keymap.custom" && payload.split(/\s+/).map(Number).some(isPloverKey);
++    const supported = needsCapability && (await this.ploverCapability()) === "supported";
++    const keyboard = this.device?.keyboard;
++    validatePloverWrite(command, payload, supported, keyboard ? keyboard.rows * keyboard.columns : 80);
++  }
++
+   async command(cmd: string, ...args: Array<string>) {
+     if (this.isClosed || (this.port === undefined && !this.file)) return undefined;
+ 
++    await this.validateWrite(cmd, ...args);
++
+     // HashMap cache to improve performance
+     if (!args || args.length === 0) {
+       // if no args and it hits the cache, return the cache
+@@ -297,6 +332,7 @@ class Device implements DeviceClass {
+ 
+   async noCacheCommand(cmd: string, ...args: Array<string>) {
+     if (this.isClosed || (this.port === undefined && !this.file)) return undefined;
++    await this.validateWrite(cmd, ...args);
+ 
+     let result = "";
+     this.isSending = true;
+diff --git a/src/api/comms/Device.unit.ts b/src/api/comms/Device.unit.ts
+index da7de157..98a706c6 100644
+--- a/src/api/comms/Device.unit.ts
++++ b/src/api/comms/Device.unit.ts
+@@ -4,6 +4,7 @@ import { SerialPort } from "serialport";
+ import { ErrorCallback } from "@serialport/stream";
+ import Device from "./Device";
+ import HID from "../hid/hid";
++import { DefyWired, DefyWireless, RaiseISO, SonseiWireless } from "../hardware-virtual";
+ 
+ // Mock serialport
+ vi.mock("serialport");
+@@ -334,6 +335,63 @@ describe("Device", () => {
+     });
+   });
+ 
++  describe("PloverHID capability", () => {
++    it("rediscovers firmware support after the layout editor replaces the command registry", async () => {
++      const dev = new Device({ path: "/dev/ttyUSB0", device: DefyWireless.device } as any, "serial");
++      dev.isClosed = false;
++      // LayoutEditor recreates commands when applying the keyboard language.
++      dev.commands = {};
++      const request = vi.spyOn(dev, "request").mockImplementation(async command => {
++        if (command === "help") return "keymap.custom\r\nploverhid.version\nploverhid.faults\r\nhelp";
++        if (command === "ploverhid.version") return "1";
++        throw new Error(`Unexpected command: ${command}`);
++      });
++      expect(await dev.ploverCapability()).toBe("supported");
++      expect(request).toHaveBeenCalledWith("help");
++      expect(request).toHaveBeenCalledWith("ploverhid.version");
++    });
++
++    it("does not enable PloverHID when refreshed firmware help lacks the command", async () => {
++      const dev = new Device({ path: "/dev/ttyUSB0", device: DefyWireless.device } as any, "serial");
++      dev.isClosed = false;
++      const request = vi.spyOn(dev, "request").mockResolvedValue("keymap.custom\r\nhelp");
++      expect(await dev.ploverCapability()).toBe("unsupported");
++      expect(request).toHaveBeenCalledTimes(1);
++    });
++
++    it("keeps failed help refreshes unverified", async () => {
++      const dev = new Device({ path: "/dev/ttyUSB0", device: DefyWireless.device } as any, "serial");
++      dev.isClosed = false;
++      vi.spyOn(dev, "request").mockRejectedValue(new Error("disconnected"));
++      expect(await dev.ploverCapability()).toBe("unknown");
++    });
++
++    it.each([DefyWired, DefyWireless, SonseiWireless])(
++      "supports PloverHID on a virtual $device.info.keyboardType $device.info.product",
++      async parameters => {
++        const dev = new Device(structuredClone(parameters), "virtual");
++        const request = vi.spyOn(dev, "request");
++
++        expect(await dev.ploverCapability()).toBe("supported");
++        expect(request).not.toHaveBeenCalled();
++
++        await dev.command("keymap.custom", "57344 57407");
++        expect(await dev.noCacheCommand("keymap.custom")).toBe("57344 57407");
++      },
++    );
++
++    it("keeps other virtual keyboards unverified", async () => {
++      const dev = new Device(structuredClone(RaiseISO), "virtual");
++      expect(await dev.ploverCapability()).toBe("unknown");
++    });
++
++    it.each([DefyWireless, SonseiWireless])("keeps closed virtual $device.info.product devices unverified", async parameters => {
++      const dev = new Device(structuredClone(parameters), "virtual");
++      dev.isClosed = true;
++      expect(await dev.ploverCapability()).toBe("unknown");
++    });
++  });
++
+   describe("virtualRequest", () => {
+     it("should store and retrieve data from the virtual file dictionary", async () => {
+       const virtualParams = {
+diff --git a/src/api/keymap/db.ts b/src/api/keymap/db.ts
+index 6e1961ad..e62ea220 100644
+--- a/src/api/keymap/db.ts
++++ b/src/api/keymap/db.ts
+@@ -42,6 +42,7 @@ import { OneShotModifierTable, OneShotLayerTable } from "./db/oneshot";
+ import { DualUseModifierTables, DualUseLayerTables } from "./db/dualuse";
+ import LeaderTable from "./db/leader";
+ import StenoTable from "./db/steno";
++import PloverHIDTable from "./db/ploverhid";
+ import SpaceCadetTable from "./db/spacecadet";
+ 
+ // languageLayouts - all available languages for layouts
+@@ -85,6 +86,7 @@ const defaultBaseKeyCodeTable: BaseKeycodeTableType[] = [
+   OneShotLayerTable,
+   LeaderTable,
+   StenoTable,
++  PloverHIDTable,
+   SpaceCadetTable,
+   Battery,
+   Bluetooth,
+@@ -216,6 +218,7 @@ class KeymapDB {
+       case TapDanceTable.keys.map(r => r.code).includes(keyCode):
+       case LeaderTable.keys.map(r => r.code).includes(keyCode):
+       case StenoTable.keys.map(r => r.code).includes(keyCode):
++      case PloverHIDTable.keys.map(r => r.code).includes(keyCode):
+       case SpaceCadetTable.keys.map(r => r.code).includes(keyCode):
+         // Multiple special keys
+         return { base: 0, modified: keyCode };
+diff --git a/src/api/keymap/db/ploverhid.ts b/src/api/keymap/db/ploverhid.ts
+new file mode 100644
+index 00000000..6e825934
+--- /dev/null
++++ b/src/api/keymap/db/ploverhid.ts
+@@ -0,0 +1,6 @@
++import { PLOVER_FIRST, PLOVER_KEYS } from "../../ploverhid/ploverhid";
++
++export default {
++  groupName: "PloverHID",
++  keys: PLOVER_KEYS.map((name, index) => ({ code: PLOVER_FIRST + index, labels: { top: "PLV", primary: name } })),
++};
+diff --git a/src/api/ploverhid/capability.test.ts b/src/api/ploverhid/capability.test.ts
+new file mode 100644
+index 00000000..a79a928b
+--- /dev/null
++++ b/src/api/ploverhid/capability.test.ts
+@@ -0,0 +1,21 @@
++import { describe, it, expect, vi } from "vitest";
++import { detectPloverCapability } from "./ploverhid";
++
++describe("PloverHID capability discovery", () => {
++  it("requires both command advertisement and a recognized version", async () => {
++    const read = vi.fn(async () => "1\r\n");
++    expect(await detectPloverCapability([], read)).toBe("unsupported");
++    expect(read).not.toHaveBeenCalled();
++    expect(await detectPloverCapability(["ploverhid.version"], read)).toBe("supported");
++    expect(await detectPloverCapability(["ploverhid.version"], async () => "2")).toBe("unsupported");
++  });
++  it("fails closed on missing help, malformed replies, and connection failures", async () => {
++    expect(await detectPloverCapability(undefined, async () => "1")).toBe("unknown");
++    expect(await detectPloverCapability(["ploverhid.version"], async () => "1 garbage")).toBe("unknown");
++    expect(
++      await detectPloverCapability(["ploverhid.version"], async () => {
++        throw new Error("disconnected");
++      }),
++    ).toBe("unknown");
++  });
++});
+diff --git a/src/api/ploverhid/contract.json b/src/api/ploverhid/contract.json
+new file mode 100644
+index 00000000..8783967d
+--- /dev/null
++++ b/src/api/ploverhid/contract.json
+@@ -0,0 +1,322 @@
++[
++  {
++    "index": 0,
++    "code": 57344,
++    "name": "S1-"
++  },
++  {
++    "index": 1,
++    "code": 57345,
++    "name": "T-"
++  },
++  {
++    "index": 2,
++    "code": 57346,
++    "name": "K-"
++  },
++  {
++    "index": 3,
++    "code": 57347,
++    "name": "P-"
++  },
++  {
++    "index": 4,
++    "code": 57348,
++    "name": "W-"
++  },
++  {
++    "index": 5,
++    "code": 57349,
++    "name": "H-"
++  },
++  {
++    "index": 6,
++    "code": 57350,
++    "name": "R-"
++  },
++  {
++    "index": 7,
++    "code": 57351,
++    "name": "A-"
++  },
++  {
++    "index": 8,
++    "code": 57352,
++    "name": "O-"
++  },
++  {
++    "index": 9,
++    "code": 57353,
++    "name": "*1"
++  },
++  {
++    "index": 10,
++    "code": 57354,
++    "name": "-E"
++  },
++  {
++    "index": 11,
++    "code": 57355,
++    "name": "-U"
++  },
++  {
++    "index": 12,
++    "code": 57356,
++    "name": "-F"
++  },
++  {
++    "index": 13,
++    "code": 57357,
++    "name": "-R"
++  },
++  {
++    "index": 14,
++    "code": 57358,
++    "name": "-P"
++  },
++  {
++    "index": 15,
++    "code": 57359,
++    "name": "-B"
++  },
++  {
++    "index": 16,
++    "code": 57360,
++    "name": "-L"
++  },
++  {
++    "index": 17,
++    "code": 57361,
++    "name": "-G"
++  },
++  {
++    "index": 18,
++    "code": 57362,
++    "name": "-T"
++  },
++  {
++    "index": 19,
++    "code": 57363,
++    "name": "-S"
++  },
++  {
++    "index": 20,
++    "code": 57364,
++    "name": "-D"
++  },
++  {
++    "index": 21,
++    "code": 57365,
++    "name": "-Z"
++  },
++  {
++    "index": 22,
++    "code": 57366,
++    "name": "#1"
++  },
++  {
++    "index": 23,
++    "code": 57367,
++    "name": "S2-"
++  },
++  {
++    "index": 24,
++    "code": 57368,
++    "name": "*2"
++  },
++  {
++    "index": 25,
++    "code": 57369,
++    "name": "*3"
++  },
++  {
++    "index": 26,
++    "code": 57370,
++    "name": "*4"
++  },
++  {
++    "index": 27,
++    "code": 57371,
++    "name": "#2"
++  },
++  {
++    "index": 28,
++    "code": 57372,
++    "name": "#3"
++  },
++  {
++    "index": 29,
++    "code": 57373,
++    "name": "#4"
++  },
++  {
++    "index": 30,
++    "code": 57374,
++    "name": "#5"
++  },
++  {
++    "index": 31,
++    "code": 57375,
++    "name": "#6"
++  },
++  {
++    "index": 32,
++    "code": 57376,
++    "name": "#7"
++  },
++  {
++    "index": 33,
++    "code": 57377,
++    "name": "#8"
++  },
++  {
++    "index": 34,
++    "code": 57378,
++    "name": "#9"
++  },
++  {
++    "index": 35,
++    "code": 57379,
++    "name": "#A"
++  },
++  {
++    "index": 36,
++    "code": 57380,
++    "name": "#B"
++  },
++  {
++    "index": 37,
++    "code": 57381,
++    "name": "#C"
++  },
++  {
++    "index": 38,
++    "code": 57382,
++    "name": "X1"
++  },
++  {
++    "index": 39,
++    "code": 57383,
++    "name": "X2"
++  },
++  {
++    "index": 40,
++    "code": 57384,
++    "name": "X3"
++  },
++  {
++    "index": 41,
++    "code": 57385,
++    "name": "X4"
++  },
++  {
++    "index": 42,
++    "code": 57386,
++    "name": "X5"
++  },
++  {
++    "index": 43,
++    "code": 57387,
++    "name": "X6"
++  },
++  {
++    "index": 44,
++    "code": 57388,
++    "name": "X7"
++  },
++  {
++    "index": 45,
++    "code": 57389,
++    "name": "X8"
++  },
++  {
++    "index": 46,
++    "code": 57390,
++    "name": "X9"
++  },
++  {
++    "index": 47,
++    "code": 57391,
++    "name": "X10"
++  },
++  {
++    "index": 48,
++    "code": 57392,
++    "name": "X11"
++  },
++  {
++    "index": 49,
++    "code": 57393,
++    "name": "X12"
++  },
++  {
++    "index": 50,
++    "code": 57394,
++    "name": "X13"
++  },
++  {
++    "index": 51,
++    "code": 57395,
++    "name": "X14"
++  },
++  {
++    "index": 52,
++    "code": 57396,
++    "name": "X15"
++  },
++  {
++    "index": 53,
++    "code": 57397,
++    "name": "X16"
++  },
++  {
++    "index": 54,
++    "code": 57398,
++    "name": "X17"
++  },
++  {
++    "index": 55,
++    "code": 57399,
++    "name": "X18"
++  },
++  {
++    "index": 56,
++    "code": 57400,
++    "name": "X19"
++  },
++  {
++    "index": 57,
++    "code": 57401,
++    "name": "X20"
++  },
++  {
++    "index": 58,
++    "code": 57402,
++    "name": "X21"
++  },
++  {
++    "index": 59,
++    "code": 57403,
++    "name": "X22"
++  },
++  {
++    "index": 60,
++    "code": 57404,
++    "name": "X23"
++  },
++  {
++    "index": 61,
++    "code": 57405,
++    "name": "X24"
++  },
++  {
++    "index": 62,
++    "code": 57406,
++    "name": "X25"
++  },
++  {
++    "index": 63,
++    "code": 57407,
++    "name": "X26"
++  }
++]
+diff --git a/src/api/ploverhid/keymap.test.ts b/src/api/ploverhid/keymap.test.ts
+new file mode 100644
+index 00000000..71770726
+--- /dev/null
++++ b/src/api/ploverhid/keymap.test.ts
+@@ -0,0 +1,15 @@
++import { it, expect, vi } from "vitest";
++import KeymapDB from "../keymap/db";
++import contract from "./contract.json";
++
++vi.mock("@Renderer/utils/Store", () => ({ default: { getStore: () => ({ get: () => "en-US" }) } }));
++it("round trips PLV codes through the real layout catalog without changing legacy steno", () => {
++  const db = new KeymapDB();
++  for (const entry of contract) {
++    expect(db.parse(entry.code)).toMatchObject({ keyCode: entry.code, label: entry.name, extraLabel: "PLV" });
++    const split = db.keySegmentor(entry.code);
++    expect(split).toEqual({ base: 0, modified: entry.code });
++    expect(db.allCodes.flatMap(table => table.keys).filter(key => key.code === entry.code)).toHaveLength(1);
++  }
++  expect(db.parse(53549)).toMatchObject({ keyCode: 53549, extraLabel: "Steno" });
++});
+diff --git a/src/api/ploverhid/ploverhid.test.ts b/src/api/ploverhid/ploverhid.test.ts
+new file mode 100644
+index 00000000..3e48dafa
+--- /dev/null
++++ b/src/api/ploverhid/ploverhid.test.ts
+@@ -0,0 +1,41 @@
++import { describe, it, expect } from "vitest";
++import contract from "./contract.json";
++import table from "../keymap/db/ploverhid";
++import { validatePloverWrite, PLOVER_KEYS } from "./ploverhid";
++
++describe("PloverHID device writes", () => {
++  it("preserves ordinary layouts but identifies unsupported PLV positions", () => {
++    expect(() => validatePloverWrite("keymap.custom", "4 53549 65535", false, 80)).not.toThrow();
++    expect(() => validatePloverWrite("keymap.custom", "4 57344", false, 80)).toThrow("layer 1, key 2");
++    expect(() => validatePloverWrite("keymap.custom", "57344 57407", true, 80)).not.toThrow();
++  });
++  it("keeps all protocol identities unique and in wire order", () => {
++    expect(PLOVER_KEYS).toHaveLength(64);
++    expect(new Set(PLOVER_KEYS).size).toBe(64);
++    expect([PLOVER_KEYS[0], PLOVER_KEYS[22], PLOVER_KEYS[38], PLOVER_KEYS[63]]).toEqual(["S1-", "#1", "X1", "X26"]);
++  });
++});
++
++describe("excluded PloverHID actions", () => {
++  it("rejects Superkeys and encoded macro keys even on supporting firmware", () => {
++    expect(() => validatePloverWrite("superkeys.map", "4 57344 1 1 1 0", true, 80)).toThrow("Superkeys");
++    expect(() => validatePloverWrite("macros.map", "3 224 0 4 224 0 0", true, 80)).toThrow("macros");
++    expect(() => validatePloverWrite("macros.map", "12 224 63 0 0 0", true, 80)).toThrow("macros");
++  });
++  it("does not mistake long waits or ordinary macro keys for steno", () => {
++    expect(() => validatePloverWrite("macros.map", "2 224 0 3 0 4 4 0 4 0", false, 80)).not.toThrow();
++    expect(() => validatePloverWrite("macros.map", "255 255 255", false, 80)).not.toThrow();
++  });
++  it("rejects opaque EEPROM writes that cannot be preflighted", () => {
++    expect(() => validatePloverWrite("eeprom.contents", "0 224", false, 80)).toThrow("structured");
++  });
++});
++
++it("matches the Plover 5.4.1 catalog fixture and renders PLV labels", () => {
++  expect(table.keys.map((key, index) => ({ index, code: key.code, name: key.labels.primary }))).toEqual(contract);
++  expect(table.keys.every(key => key.labels.top === "PLV")).toBe(true);
++});
++
++it("allows the existing EEPROM factory reset", () => {
++  expect(() => validatePloverWrite("eeprom.contents", "255 255 255", false, 80)).not.toThrow();
++});
+diff --git a/src/api/ploverhid/ploverhid.ts b/src/api/ploverhid/ploverhid.ts
+new file mode 100644
+index 00000000..51aa71c8
+--- /dev/null
++++ b/src/api/ploverhid/ploverhid.ts
+@@ -0,0 +1,103 @@
++// Wire order is shared with the firmware's PloverHID/contract.json.
++export const PLOVER_FIRST = 0xe000;
++export const PLOVER_KEYS = [
++  "S1-",
++  "T-",
++  "K-",
++  "P-",
++  "W-",
++  "H-",
++  "R-",
++  "A-",
++  "O-",
++  "*1",
++  "-E",
++  "-U",
++  "-F",
++  "-R",
++  "-P",
++  "-B",
++  "-L",
++  "-G",
++  "-T",
++  "-S",
++  "-D",
++  "-Z",
++  "#1",
++  "S2-",
++  "*2",
++  "*3",
++  "*4",
++  "#2",
++  "#3",
++  "#4",
++  "#5",
++  "#6",
++  "#7",
++  "#8",
++  "#9",
++  "#A",
++  "#B",
++  "#C",
++  ...Array.from({ length: 26 }, (_, i) => `X${i + 1}`),
++];
++export const isPloverKey = (code: number) => Number.isInteger(code) && code >= PLOVER_FIRST && code < PLOVER_FIRST + 64;
++
++export type PloverCapability = "supported" | "unsupported" | "unknown";
++export async function detectPloverCapability(commands: unknown, read: () => Promise<unknown>): Promise<PloverCapability> {
++  if (!Array.isArray(commands)) return "unknown";
++  if (!commands.includes("ploverhid.version")) return "unsupported";
++  try {
++    const version = await read();
++    if (typeof version !== "string" || !/^\d+$/.test(version.trim())) return "unknown";
++    return version.trim() === "1" ? "supported" : "unsupported";
++  } catch {
++    return "unknown";
++  }
++}
++
++// Validate wire payloads before transport dispatch, including imported backups.
++export function validatePloverWrite(command: string, payload: string, supported: boolean, layerSize: number) {
++  if (!payload.trim()) return;
++  const words = payload.trim().split(/\s+/).map(Number);
++  if (command === "eeprom.contents" && !words.every(value => value === 255)) {
++    throw new Error("Raw EEPROM restore cannot validate PloverHID assignments. Restore a structured Bazecor backup instead.");
++  }
++  if (command === "keymap.custom" && !supported) {
++    const affected = words.flatMap((code, i) =>
++      isPloverKey(code) ? [`layer ${Math.floor(i / layerSize) + 1}, key ${(i % layerSize) + 1}`] : [],
++    );
++    if (affected.length)
++      throw new Error(`PloverHID requires compatible firmware (${affected.join("; ")}). Assignments have been preserved.`);
++  }
++  if (/^superkeys?\.map$/.test(command) && words.some(isPloverKey)) {
++    throw new Error("PloverHID is supported only on direct keys, not Superkeys.");
++  }
++  if (command === "macros.map") {
++    for (let i = 0; i < words.length; ) {
++      const step = words[i];
++      i += 1;
++      if (step === 255) break; // erased storage
++      if (step === 1 || step === 2) {
++        i += 2; // interval / wait
++      } else if (step !== undefined && step >= 3 && step <= 5) {
++        if (isPloverKey((words[i] ?? 0) * 256 + (words[i + 1] ?? 0)))
++          throw new Error("PloverHID is supported only on direct keys, not macros.");
++        i += 2;
++      } else if (step !== undefined && step >= 6 && step <= 8) i += 1;
++      else if (step === 12) {
++        while (i + 1 < words.length && (words[i] !== 0 || words[i + 1] !== 0)) {
++          if (isPloverKey((words[i] ?? 0) * 256 + (words[i + 1] ?? 0)))
++            throw new Error("PloverHID is supported only on direct keys, not macros.");
++          i += 2;
++        }
++        i += 2;
++      } else if (step === 13) {
++        while (i < words.length && words[i] !== 0) i += 1;
++        i += 1;
++      } else if (![0, 9, 10, 11].includes(step ?? -1)) {
++        throw new Error("Cannot validate an unknown macro action before writing it.");
++      }
++    }
++  }
++}
+diff --git a/src/lens/renderer/keycodes.ts b/src/lens/renderer/keycodes.ts
+index 61d13cec..81b30149 100644
+--- a/src/lens/renderer/keycodes.ts
++++ b/src/lens/renderer/keycodes.ts
+@@ -1,3 +1,4 @@
++import { isPloverKey, PLOVER_FIRST, PLOVER_KEYS } from "../../api/ploverhid/ploverhid";
+ import type { DecodedKey, FunctionIconName } from "../shared/types";
+ import type { SymbolOverrides } from "./layouts";
+ 
+@@ -368,6 +369,7 @@ export function decodeKey(
+     return { primary: "MACRO", subtitle: macroNames[idx] || `${idx + 1}`, hold: "" };
+   }
+ 
++  if (isPloverKey(code)) return { primary: PLOVER_KEYS[code - PLOVER_FIRST], subtitle: "PLV", hold: "" };
+   if (code >= STENO_MIN && code <= STENO_MAX) return { primary: "Steno", subtitle: STENO_LABELS[code - STENO_MIN], hold: "" };
+   // Leader shares codes with the middle of the TapDance range; Bazecor resolves
+   // the collision in Leader's favor, so check it first.
+diff --git a/src/renderer/modules/KeyPickerKeyboard/KeyPickerKeyboard.tsx b/src/renderer/modules/KeyPickerKeyboard/KeyPickerKeyboard.tsx
+index 8b00d598..bed6cd68 100644
+--- a/src/renderer/modules/KeyPickerKeyboard/KeyPickerKeyboard.tsx
++++ b/src/renderer/modules/KeyPickerKeyboard/KeyPickerKeyboard.tsx
+@@ -1,5 +1,6 @@
+ /* eslint-disable import/no-cycle */
+ import React, { useEffect, useRef, useState } from "react";
++import { useDevice } from "@Renderer/DeviceContext";
+ import Styled from "styled-components";
+ import { motion } from "framer-motion";
+ import log from "electron-log/renderer";
+@@ -39,6 +40,8 @@ import { Picker } from ".";
+ import ModPicker from "./ModPicker";
+ import ModifiersTab from "../KeysTabs/ModifiersTab";
+ import Store from "@Renderer/utils/Store";
++import { isPloverKey, PloverCapability } from "../../../api/ploverhid/ploverhid";
++import PloverHIDTab from "../KeysTabs/PloverHIDTab";
+ 
+ // Icons
+ 
+@@ -277,6 +280,28 @@ function KeyPickerKeyboard(props: Props) {
+     mouseWheel,
+     resetScroll,
+   } = props;
++  const { state: deviceState } = useDevice();
++  const { currentDevice } = deviceState;
++  const [plover, setPlover] = useState<{ device: typeof currentDevice; capability: PloverCapability }>({
++    device: undefined,
++    capability: "unknown",
++  });
++  useEffect(() => {
++    let active = true;
++    setPlover({ device: currentDevice, capability: "unknown" });
++    if (currentDevice && !currentDevice.isClosed)
++      currentDevice.ploverCapability().then(capability => {
++        if (active) setPlover({ device: currentDevice, capability });
++      });
++    return () => {
++      active = false;
++    };
++  }, [currentDevice, currentDevice?.isClosed]);
++  const ploverSupported = plover.device === currentDevice && !currentDevice?.isClosed && plover.capability === "supported";
++  const ploverMessage =
++    plover.capability === "unsupported"
++      ? "PloverHID requires compatible keyboard firmware."
++      : "Connect compatible firmware to verify PloverHID support.";
+   const prevProps = useRef(props);
+   const overflowRef = React.createRef<HTMLElement>();
+ 
+@@ -307,6 +332,7 @@ function KeyPickerKeyboard(props: Props) {
+     tabList.push("tabKeys");
+     tabList.push("tabLayers");
+     tabList.push("tabMacro");
++    if (actTab !== "super") tabList.push("tabPloverHID");
+     if (actTab !== "super") tabList.push("tabSuperKeys");
+     tabList.push("tabMedia");
+     tabList.push("tabMouse");
+@@ -345,6 +371,7 @@ function KeyPickerKeyboard(props: Props) {
+     if (keyCode >= 54108 && keyCode <= 54111) tab = "tabWireless";
+     if (keyCode >= 54112 && keyCode <= 54114) tab = "tabLayerLens";
+ 
++    if (isPloverKey(keyCode) && actTab !== "super") tab = "tabPloverHID";
+     log.info("detectedTab", keyCode, tab);
+     if (state.currentTab === "tabLayers" && tab === "tabKeys" && keyCode > 223) tab = "tabLayers";
+     /* keep Advanced Modifiers enabled regardless of sk20 */
+@@ -427,6 +454,24 @@ function KeyPickerKeyboard(props: Props) {
+                 <TabsTrigger value="tabLayers" variant="tab" className="text-sm [&_svg]:w-[20px] py-2" disabled={disable}>
+                   <IconLayers size="sm" /> Layers and Modifiers
+                 </TabsTrigger>
++                {actTab !== "super" && (
++                  <>
++                    <TabsTrigger
++                      value="tabPloverHID"
++                      variant="tab"
++                      className="text-sm py-2"
++                      disabled={disable || !ploverSupported}
++                      title={!ploverSupported ? ploverMessage : undefined}
++                    >
++                      <IconKeyboard /> PloverHID
++                    </TabsTrigger>
++                    {!ploverSupported && (
++                      <p className="max-w-48 px-2 text-xs opacity-70" role="status">
++                        {ploverMessage}
++                      </p>
++                    )}
++                  </>
++                )}
+                 <TabsTrigger value="tabMacro" variant="tab" className="text-sm [&_svg]:w-[20px] py-2" disabled={disable}>
+                   <IconRobot size="sm" /> Macros
+                 </TabsTrigger>
+@@ -467,6 +512,12 @@ function KeyPickerKeyboard(props: Props) {
+             className="keyBoardPickerWrapper w-full rounded-regular py-4 px-8 bg-gray-25 dark:bg-[#25273B] shadow-lg h-[370px] overflow-auto"
+             ref={overflowRef}
+           >
++            {actTab !== "super" && (
++              <TabsContent value="tabPloverHID">
++                {!ploverSupported && <p role="status">{ploverMessage}</p>}
++                <PloverHIDTab onKeySelect={onKeySelect} selected={KC} disabled={disable || !ploverSupported} />
++              </TabsContent>
++            )}
+             <TabsContent value="tabKeys">
+               <motion.div initial="hidden" animate="visible" key="tabKeys" variants={tabVariants}>
+                 <>
+diff --git a/src/renderer/modules/KeysTabs/PloverHIDTab.test.tsx b/src/renderer/modules/KeysTabs/PloverHIDTab.test.tsx
+new file mode 100644
+index 00000000..35a8589a
+--- /dev/null
++++ b/src/renderer/modules/KeysTabs/PloverHIDTab.test.tsx
+@@ -0,0 +1,84 @@
++import React from "react";
++import { render, screen, fireEvent, cleanup, within } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import PloverHIDTab from "./PloverHIDTab";
++import { PLOVER_FIRST, PLOVER_KEYS } from "../../../api/ploverhid/ploverhid";
++
++afterEach(cleanup);
++describe("PloverHID picker", () => {
++  it("offers all 64 distinct keys and selects the protocol code", () => {
++    const select = vi.fn();
++    render(<PloverHIDTab onKeySelect={select} selected={57344} disabled={false} />);
++    expect(screen.getAllByRole("button")).toHaveLength(64);
++    expect(screen.getByRole("button", { name: "PloverHID S1-" }).getAttribute("aria-pressed")).toBe("true");
++    PLOVER_KEYS.forEach((label, index) => {
++      fireEvent.click(screen.getByRole("button", { name: `PloverHID ${label}` }));
++      expect(select).toHaveBeenLastCalledWith(PLOVER_FIRST + index);
++    });
++    expect(screen.queryByText("PLV")).toBeNull();
++  });
++  it("groups the approved standard layout and puts #C before the additional keys", () => {
++    render(<PloverHIDTab onKeySelect={vi.fn()} selected={0} disabled={false} />);
++    const standard = within(screen.getByRole("group", { name: "Standard steno keys" }));
++    expect(standard.getAllByRole("button").map(button => button.textContent)).toEqual([
++      "#1",
++      "#2",
++      "#3",
++      "#4",
++      "#5",
++      "#6",
++      "#7",
++      "#8",
++      "#9",
++      "#A",
++      "#B",
++      "S1-",
++      "T-",
++      "P-",
++      "H-",
++      "*1",
++      "*3",
++      "-F",
++      "-P",
++      "-L",
++      "-T",
++      "-D",
++      "S2-",
++      "K-",
++      "W-",
++      "R-",
++      "*2",
++      "*4",
++      "-R",
++      "-B",
++      "-G",
++      "-S",
++      "-Z",
++      "A-",
++      "O-",
++      "-E",
++      "-U",
++    ]);
++    expect(standard.getByRole("button", { name: "PloverHID S2-" }).style.gridColumn).toBe(
++      standard.getByRole("button", { name: "PloverHID S1-" }).style.gridColumn,
++    );
++    ["A-", "O-"].forEach(label =>
++      expect(standard.getByRole("button", { name: `PloverHID ${label}` }).style.transform).toBe("translateX(50%)"),
++    );
++    ["-E", "-U"].forEach(label =>
++      expect(standard.getByRole("button", { name: `PloverHID ${label}` }).style.transform).toBe("translateX(-50%)"),
++    );
++    const additional = within(screen.getByRole("group", { name: "Additional keys" }));
++    expect(additional.getAllByRole("button").map(button => button.textContent)).toEqual([
++      "#C",
++      ...Array.from({ length: 26 }, (_, i) => `X${i + 1}`),
++    ]);
++  });
++  it("cannot assign a key while support is unavailable", () => {
++    const select = vi.fn();
++    render(<PloverHIDTab onKeySelect={select} selected={0} disabled />);
++    fireEvent.click(screen.getByRole("button", { name: "PloverHID #1" }));
++    expect(select).not.toHaveBeenCalled();
++    expect(screen.getAllByRole("button").every(button => button.hasAttribute("disabled"))).toBe(true);
++  });
++});
+diff --git a/src/renderer/modules/KeysTabs/PloverHIDTab.tsx b/src/renderer/modules/KeysTabs/PloverHIDTab.tsx
+new file mode 100644
+index 00000000..f1e2c860
+--- /dev/null
++++ b/src/renderer/modules/KeysTabs/PloverHIDTab.tsx
+@@ -0,0 +1,69 @@
++import React from "react";
++import { PLOVER_FIRST, PLOVER_KEYS } from "../../../api/ploverhid/ploverhid";
++
++// Positions are independent of wire order; each key has exactly one selector.
++const rows = [
++  [22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
++  [0, 1, 3, 5, 9, 25, 12, 14, 16, 18, 20],
++  [23, 2, 4, 6, 24, 26, 13, 15, 17, 19, 21],
++  [null, null, 7, 8, null, null, 10, 11, null, null, null],
++];
++export default function PloverHIDTab({
++  onKeySelect,
++  selected,
++  disabled,
++}: {
++  onKeySelect: (code: number) => void;
++  selected: number;
++  disabled: boolean;
++}) {
++  const key = (index: number, style?: React.CSSProperties, short = false) => (
++    <button
++      type="button"
++      key={index}
++      disabled={disabled}
++      aria-pressed={selected === PLOVER_FIRST + index}
++      aria-label={`PloverHID ${PLOVER_KEYS[index]}`}
++      onClick={() => onKeySelect(PLOVER_FIRST + index)}
++      style={style}
++      className={`w-full min-w-0 rounded border p-0 text-xs sm:text-sm disabled:opacity-40 focus-visible:outline focus-visible:outline-2 ${short ? "h-6" : "h-12"} ${selected === PLOVER_FIRST + index ? "bg-purple-100 text-purple-900" : "bg-transparent"}`}
++    >
++      {PLOVER_KEYS[index]}
++    </button>
++  );
++  return (
++    <div className="space-y-4">
++      <p>Assign a key for Plover’s Plover HID machine. Ordinary keys continue working normally.</p>
++      <fieldset disabled={disabled} className="space-y-2">
++        <legend className="mb-2 font-semibold">Standard steno keys</legend>
++        <div
++          className="grid gap-2"
++          style={{
++            // The empty center track adds half a key width to the normal gap.
++            gridTemplateColumns: "repeat(5, minmax(0, 1fr)) max(0px, calc((100% - 80px) / 23 - 8px)) repeat(6, minmax(0, 1fr))",
++          }}
++        >
++          {rows.flatMap((row, rowIndex) =>
++            row.map((index, column) =>
++              index === null
++                ? null
++                : key(
++                    index,
++                    {
++                      gridRow: rowIndex + 1,
++                      gridColumn: column + 1 + (column >= 5 ? 1 : 0),
++                      transform: rowIndex === 3 ? `translateX(${column < 5 ? "50%" : "-50%"})` : undefined,
++                    },
++                    rowIndex === 0,
++                  ),
++            ),
++          )}
++        </div>
++      </fieldset>
++      <fieldset disabled={disabled}>
++        <legend className="mb-2 font-semibold">Additional keys</legend>
++        <div className="grid grid-cols-11 gap-2">{Array.from({ length: 27 }, (_, i) => key(i + 37))}</div>
++      </fieldset>
++    </div>
++  );
++}
+diff --git a/src/renderer/views/LayoutEditor.tsx b/src/renderer/views/LayoutEditor.tsx
+index 691c87ed..167ea190 100644
+--- a/src/renderer/views/LayoutEditor.tsx
++++ b/src/renderer/views/LayoutEditor.tsx
+@@ -964,7 +964,7 @@ const LayoutEditor = (props: LayoutEditorProps) => {
+       setIsSaving(false);
+       log.info("Changes saved.");
+     } catch (error) {
+-      toast.error(<ToastMessage title="Error when saving" content={error} icon={<IconArrowDownWithLine />} />, {
++      toast.error(<ToastMessage title="Error when saving" content={error instanceof Error ? error.message : String(error)} icon={<IconArrowDownWithLine />} />, {
+         autoClose: 2000,
+         icon: "",
+       });
+diff --git a/src/renderer/views/MacroEditor.tsx b/src/renderer/views/MacroEditor.tsx
+index be3e5862..27ad9b29 100644
+--- a/src/renderer/views/MacroEditor.tsx
++++ b/src/renderer/views/MacroEditor.tsx
+@@ -239,6 +239,9 @@ function MacroEditor(props: MacroEditorProps) {
+     localNeurons[localNeurons.findIndex(n => n.id === neuronID)].macros = newMacros;
+     store.set("neurons", localNeurons);
+     try {
++      await currentDevice.validateWrite("keymap.custom", serializeKeymap(keymap.custom));
++      await currentDevice.validateWrite("superkeys.map", serializeSuperkeys(superkeys));
++      await currentDevice.validateWrite("macros.map", serializeMacros(newMacros, state.totalMemory));
+       await currentDevice.command("macros.map", serializeMacros(newMacros, state.totalMemory));
+       log.info(keymap.custom);
+       await currentDevice.command("keymap.custom", serializeKeymap(keymap.custom));
+diff --git a/src/renderer/views/SuperkeysEditor.tsx b/src/renderer/views/SuperkeysEditor.tsx
+index 6207630e..d31d5be3 100644
+--- a/src/renderer/views/SuperkeysEditor.tsx
++++ b/src/renderer/views/SuperkeysEditor.tsx
+@@ -289,6 +289,8 @@ function SuperkeysEditor(props: SuperkeysEditorProps) {
+     localNeurons[nIdx].superkeys = superkeys;
+     log.info("Loaded neurons: ", JSON.stringify(localNeurons));
+     try {
++      if (keymap?.custom) await currentDevice.validateWrite("keymap.custom", serializeKeymap(keymap.custom));
++      await currentDevice.validateWrite("superkeys.map", serializeSuperkeys(superkeys));
+       store.set("neurons", localNeurons);
+       // Send superkeys map first (Superkeys Editor requirement)
+       const sendSK = serializeSuperkeys(superkeys);
